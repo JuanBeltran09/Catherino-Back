@@ -1,0 +1,268 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum PaymentMethod {
+  EFECTIVO
+  TARJETA
+  NEQUI
+  MIXTO
+}
+
+enum InvoiceStatus {
+  PENDIENTE
+  PAGADA
+}
+
+enum LayawayStatus {
+  ACTIVO
+  RETIRADO
+  CANCELADO
+}
+
+enum RecurrenceFrequency {
+  SEMANAL
+  QUINCENAL
+  MENSUAL
+  ANUAL
+}
+
+model Brand {
+  id          String            @id @default(cuid())
+  name        String            @unique
+  contactInfo String?
+  active      Boolean           @default(true)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  products    Product[]
+  invoices    PurchaseInvoice[]
+
+  @@index([active])
+}
+
+model Category {
+  id           String    @id @default(cuid())
+  name         String    @unique
+  defaultSizes String[]
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  products     Product[]
+
+  @@index([active])
+}
+
+model Product {
+  id            String           @id @default(cuid())
+  code          String?          @unique
+  name          String
+  description   String?
+  color         String?
+  purchasePrice Decimal          @db.Decimal(12, 2)
+  minSalePrice  Decimal          @db.Decimal(12, 2)
+  salePrice     Decimal          @db.Decimal(12, 2)
+  categoryId    String
+  brandId       String
+  active        Boolean          @default(true)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  category      Category         @relation(fields: [categoryId], references: [id])
+  brand         Brand            @relation(fields: [brandId], references: [id])
+  variants      ProductVariant[]
+
+  @@index([categoryId, active])
+  @@index([brandId, active])
+  @@index([name])
+}
+
+model ProductVariant {
+  id            String                @id @default(cuid())
+  productId     String
+  size          String
+  purchasePrice Decimal               @db.Decimal(12, 2)
+  minSalePrice  Decimal?              @db.Decimal(12, 2)
+  salePrice     Decimal?              @db.Decimal(12, 2)
+  stock         Int                   @default(0)
+  reservedStock Int                   @default(0)
+  sku           String?
+  active        Boolean               @default(true)
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  product       Product               @relation(fields: [productId], references: [id], onDelete: Cascade)
+  invoiceItems  PurchaseInvoiceItem[]
+  saleItems     SaleItem[]
+  layawayItems  LayawayItem[]
+
+  @@unique([productId, size, purchasePrice])
+  @@index([productId, active])
+  @@index([stock, active])
+}
+
+model PurchaseInvoice {
+  id            String                @id @default(cuid())
+  invoiceNumber String
+  brandId       String
+  totalAmount   Decimal               @db.Decimal(12, 2)
+  issueDate     DateTime              @default(now())
+  dueDate       DateTime
+  status        InvoiceStatus         @default(PENDIENTE)
+  paidAt        DateTime?
+  notes         String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  brand         Brand                 @relation(fields: [brandId], references: [id])
+  items         PurchaseInvoiceItem[]
+
+  @@index([brandId, issueDate])
+  @@index([status, dueDate])
+  @@index([issueDate])
+}
+
+model PurchaseInvoiceItem {
+  id               String          @id @default(cuid())
+  invoiceId        String
+  productVariantId String
+  quantity         Int
+  unitCost         Decimal         @db.Decimal(12, 2)
+  subtotal         Decimal         @db.Decimal(12, 2)
+  invoice          PurchaseInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  productVariant   ProductVariant  @relation(fields: [productVariantId], references: [id])
+
+  @@index([invoiceId])
+  @@index([productVariantId])
+}
+
+model Sale {
+  id            String        @id @default(cuid())
+  saleDate      DateTime      @default(now())
+  totalAmount   Decimal       @db.Decimal(12, 2)
+  totalCost     Decimal       @db.Decimal(12, 2)
+  totalProfit   Decimal       @db.Decimal(12, 2)
+  paymentMethod PaymentMethod
+  nequiAccount  String?
+  layawayId     String?       @unique
+  notes         String?
+  cancelled     Boolean       @default(false)
+  cancelledAt   DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  layaway       Layaway?      @relation(fields: [layawayId], references: [id])
+  items         SaleItem[]
+
+  @@index([saleDate, cancelled])
+  @@index([paymentMethod, saleDate])
+  @@index([nequiAccount, saleDate])
+}
+
+model SaleItem {
+  id               String         @id @default(cuid())
+  saleId           String
+  productVariantId String
+  quantity         Int
+  unitSalePrice    Decimal        @db.Decimal(12, 2)
+  unitCost         Decimal        @db.Decimal(12, 2)
+  subtotal         Decimal        @db.Decimal(12, 2)
+  profit           Decimal        @db.Decimal(12, 2)
+  sale             Sale           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  productVariant   ProductVariant @relation(fields: [productVariantId], references: [id])
+
+  @@index([saleId])
+  @@index([productVariantId])
+}
+
+model Layaway {
+  id                 String           @id @default(cuid())
+  customerName       String
+  customerPhone      String?
+  totalAmount        Decimal          @db.Decimal(12, 2)
+  paidAmount         Decimal          @default(0) @db.Decimal(12, 2)
+  status             LayawayStatus    @default(ACTIVO)
+  expiresAt          DateTime?
+  completedAt        DateTime?
+  cancelledAt        DateTime?
+  refunded           Boolean          @default(false)
+  refundedAmount     Decimal          @default(0) @db.Decimal(12, 2)
+  refundMethod       PaymentMethod?
+  refundNequiAccount String?
+  refundedAt         DateTime?
+  notes              String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  items              LayawayItem[]
+  payments           LayawayPayment[]
+  sale               Sale?
+
+  @@index([status, createdAt])
+  @@index([customerName])
+}
+
+model LayawayItem {
+  id               String         @id @default(cuid())
+  layawayId        String
+  productVariantId String
+  quantity         Int
+  agreedUnitPrice  Decimal        @db.Decimal(12, 2)
+  unitCostSnapshot Decimal        @db.Decimal(12, 2)
+  layaway          Layaway        @relation(fields: [layawayId], references: [id], onDelete: Cascade)
+  productVariant   ProductVariant @relation(fields: [productVariantId], references: [id])
+
+  @@index([layawayId])
+  @@index([productVariantId])
+}
+
+model LayawayPayment {
+  id            String        @id @default(cuid())
+  layawayId     String
+  amount        Decimal       @db.Decimal(12, 2)
+  paymentMethod PaymentMethod
+  nequiAccount  String?
+  paidAt        DateTime      @default(now())
+  notes         String?
+  layaway       Layaway       @relation(fields: [layawayId], references: [id], onDelete: Cascade)
+
+  @@index([layawayId, paidAt])
+  @@index([paidAt, paymentMethod])
+  @@index([nequiAccount, paidAt])
+}
+
+model RecurringExpenseTemplate {
+  id              String              @id @default(cuid())
+  name            String
+  category        String
+  estimatedAmount Decimal             @db.Decimal(12, 2)
+  frequency       RecurrenceFrequency @default(MENSUAL)
+  dueDay          Int?
+  active          Boolean             @default(true)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  expenses        Expense[]
+
+  @@index([active, frequency])
+}
+
+model Expense {
+  id            String                    @id @default(cuid())
+  concept       String
+  category      String
+  amount        Decimal                   @db.Decimal(12, 2)
+  date          DateTime                  @default(now())
+  paymentMethod PaymentMethod
+  nequiAccount  String?
+  templateId    String?
+  periodKey     String?
+  notes         String?
+  createdAt     DateTime                  @default(now())
+  updatedAt     DateTime                  @updatedAt
+  template      RecurringExpenseTemplate? @relation(fields: [templateId], references: [id])
+
+  @@unique([templateId, periodKey])
+  @@index([date, paymentMethod])
+  @@index([category, date])
+  @@index([nequiAccount, date])
+}
