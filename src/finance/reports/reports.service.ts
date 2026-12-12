@@ -24,12 +24,23 @@ export class ReportsService {
           saleDate: { gte: start, lte: end },
         },
         include: {
+          payments: true,
+          layaway: {
+            include: {
+              payments: true,
+            },
+          },
           items: {
             include: {
               productVariant: {
                 include: {
                   product: {
-                    select: { id: true, name: true, code: true, brand: { select: { name: true } } },
+                    select: {
+                      id: true,
+                      name: true,
+                      code: true,
+                      brand: { select: { name: true } },
+                    },
                   },
                 },
               },
@@ -63,23 +74,35 @@ export class ReportsService {
       }),
     ]);
 
-    // 1. Ventas Devengadas y Ganancias (Sale: directas + apartados retirados en el período)
+    // 1. Ventas Devengadas y Ganancias
     let directSalesAmount = 0;
     let withdrawnLayawaysAmount = 0;
     let totalCostOfGoodsSold = 0;
     let grossProfit = 0;
 
-    // 2. Flujo de Caja Real (solo ventas directas + abonos reales recibidos en el período)
+    // 2. Flujo de Caja Real (SOLO ventas directas y gastos — SIN apartados)
     let directSalesCashIn = 0;
     const cashByMethod: Record<'EFECTIVO' | 'TARJETA' | 'NEQUI', number> = {
       EFECTIVO: 0,
       TARJETA: 0,
       NEQUI: 0,
     };
-    const nequiMap = new Map<
-      string,
-      { account: string; directSales: number; layawayPayments: number; total: number }
-    >();
+    const cashNequiMap = new Map<string, number>();
+
+    const expensesByMethod: Record<'EFECTIVO' | 'TARJETA' | 'NEQUI', number> = {
+      EFECTIVO: 0,
+      TARJETA: 0,
+      NEQUI: 0,
+    };
+    const expensesNequiMap = new Map<string, number>();
+
+    // 3. Flujo de Apartados (separado del flujo de caja real)
+    const layawayByMethod: Record<'EFECTIVO' | 'TARJETA' | 'NEQUI', number> = {
+      EFECTIVO: 0,
+      TARJETA: 0,
+      NEQUI: 0,
+    };
+    const layawayNequiMap = new Map<string, number>();
 
     const topProductMap = new Map<
       string,
@@ -97,7 +120,13 @@ export class ReportsService {
     const useMonthlyBucket = query.period === 'year';
     const trendMap = new Map<
       string,
-      { label: string; accruedSales: number; grossProfit: number; cashIn: number; expenses: number }
+      {
+        label: string;
+        accruedSales: number;
+        grossProfit: number;
+        cashIn: number;
+        expenses: number;
+      }
     >();
 
     const getBucketKey = (d: Date) => {
@@ -121,22 +150,13 @@ export class ReportsService {
       return trendMap.get(key)!;
     };
 
-    const addNequiEntry = (
+    const addMapAmount = (
+      map: Map<string, number>,
       accountRaw: string | null | undefined,
       amount: number,
-      source: 'direct' | 'layaway',
     ) => {
       const account = accountRaw?.trim() || 'Nequi sin especificar';
-      const entry = nequiMap.get(account) ?? {
-        account,
-        directSales: 0,
-        layawayPayments: 0,
-        total: 0,
-      };
-      if (source === 'direct') entry.directSales += amount;
-      else entry.layawayPayments += amount;
-      entry.total += amount;
-      nequiMap.set(account, entry);
+      map.set(account, (map.get(account) ?? 0) + amount);
     };
 
     for (const sale of salesInPeriod) {
@@ -155,17 +175,42 @@ export class ReportsService {
         withdrawnLayawaysAmount += amount;
       } else {
         directSalesAmount += amount;
-        directSalesCashIn += amount;
-        trend.cashIn += amount;
+      }
 
+      // Todo lo vendido en el período (ventas directas + apartados retirados ese día) entra al Flujo de Caja Real
+      directSalesCashIn += amount;
+      trend.cashIn += amount;
+
+      const paymentLines =
+        sale.layawayId && sale.layaway?.payments && sale.layaway.payments.length > 0
+          ? sale.layaway.payments.map((p) => ({
+              amount: Number(p.amount),
+              paymentMethod: p.paymentMethod,
+              nequiAccount: p.nequiAccount,
+            }))
+          : sale.payments && sale.payments.length > 0
+            ? sale.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount,
+                  paymentMethod: sale.paymentMethod,
+                  nequiAccount: sale.nequiAccount,
+                },
+              ];
+
+      for (const line of paymentLines) {
         if (
-          sale.paymentMethod === PaymentMethod.EFECTIVO ||
-          sale.paymentMethod === PaymentMethod.TARJETA ||
-          sale.paymentMethod === PaymentMethod.NEQUI
+          line.paymentMethod === PaymentMethod.EFECTIVO ||
+          line.paymentMethod === PaymentMethod.TARJETA ||
+          line.paymentMethod === PaymentMethod.NEQUI
         ) {
-          cashByMethod[sale.paymentMethod] += amount;
-          if (sale.paymentMethod === PaymentMethod.NEQUI) {
-            addNequiEntry(sale.nequiAccount, amount, 'direct');
+          cashByMethod[line.paymentMethod] += line.amount;
+          if (line.paymentMethod === PaymentMethod.NEQUI) {
+            addMapAmount(cashNequiMap, line.nequiAccount, line.amount);
           }
         }
       }
@@ -188,21 +233,19 @@ export class ReportsService {
       }
     }
 
-    let layawayPaymentsCashIn = 0;
+    let layawayPaymentsIn = 0;
     for (const lp of layawayPaymentsInPeriod) {
       const amount = Number(lp.amount);
-      layawayPaymentsCashIn += amount;
-      const trend = ensureTrend(getBucketKey(lp.paidAt));
-      trend.cashIn += amount;
+      layawayPaymentsIn += amount;
 
       if (
         lp.paymentMethod === PaymentMethod.EFECTIVO ||
         lp.paymentMethod === PaymentMethod.TARJETA ||
         lp.paymentMethod === PaymentMethod.NEQUI
       ) {
-        cashByMethod[lp.paymentMethod] += amount;
+        layawayByMethod[lp.paymentMethod] += amount;
         if (lp.paymentMethod === PaymentMethod.NEQUI) {
-          addNequiEntry(lp.nequiAccount, amount, 'layaway');
+          addMapAmount(layawayNequiMap, lp.nequiAccount, amount);
         }
       }
     }
@@ -213,9 +256,20 @@ export class ReportsService {
       totalExpenses += amount;
       const trend = ensureTrend(getBucketKey(exp.date));
       trend.expenses += amount;
+
+      if (
+        exp.paymentMethod === PaymentMethod.EFECTIVO ||
+        exp.paymentMethod === PaymentMethod.TARJETA ||
+        exp.paymentMethod === PaymentMethod.NEQUI
+      ) {
+        expensesByMethod[exp.paymentMethod] += amount;
+        if (exp.paymentMethod === PaymentMethod.NEQUI) {
+          addMapAmount(expensesNequiMap, exp.nequiAccount, amount);
+        }
+      }
     }
 
-    const layawayRefundsCashOut = refundedLayawaysInPeriod.reduce(
+    const layawayRefundsOut = refundedLayawaysInPeriod.reduce(
       (sum, l) => sum + Number(l.refundedAmount),
       0,
     );
@@ -227,8 +281,9 @@ export class ReportsService {
         ? Number(((grossProfit / totalSalesAmount) * 100).toFixed(2))
         : 0;
 
-    const totalCashIn = directSalesCashIn + layawayPaymentsCashIn;
-    const totalCashOut = totalExpenses + layawayRefundsCashOut;
+    // Flujo de Caja Real (SIN dinero de apartados)
+    const totalCashIn = directSalesCashIn;
+    const totalCashOut = totalExpenses;
     const netCashFlow = totalCashIn - totalCashOut;
 
     const heldAmount = activeLayaways.reduce(
@@ -251,6 +306,11 @@ export class ReportsService {
       .sort((a, b) => b.unitsSold - a.unitsSold)
       .slice(0, 10);
 
+    const toSortedNequiList = (map: Map<string, number>) =>
+      Array.from(map.entries())
+        .map(([account, total]) => ({ account, total }))
+        .sort((a, b) => b.total - a.total);
+
     return {
       range: { start: start.toISOString(), end: end.toISOString() },
       accrued: {
@@ -266,16 +326,21 @@ export class ReportsService {
       },
       cashFlow: {
         directSalesCashIn,
-        layawayPaymentsCashIn,
         totalCashIn,
         expensesCashOut: totalExpenses,
-        layawayRefundsCashOut,
         totalCashOut,
         netCashFlow,
         byPaymentMethod: cashByMethod,
-        byNequiAccount: Array.from(nequiMap.values()).sort(
-          (a, b) => b.total - a.total,
-        ),
+        expensesByPaymentMethod: expensesByMethod,
+        byNequiAccount: toSortedNequiList(cashNequiMap),
+        expensesByNequiAccount: toSortedNequiList(expensesNequiMap),
+      },
+      layawaysFlow: {
+        paymentsIn: layawayPaymentsIn,
+        refundsOut: layawayRefundsOut,
+        netLayawayFlow: layawayPaymentsIn - layawayRefundsOut,
+        byPaymentMethod: layawayByMethod,
+        byNequiAccount: toSortedNequiList(layawayNequiMap),
       },
       layawaysControl: {
         activeCount: activeLayaways.length,
@@ -381,8 +446,15 @@ export class ReportsService {
 
     stockAlerts.sort((a, b) => a.stock - b.stock);
 
+    const todayCashSales = todaySummary.cashFlow.byPaymentMethod.EFECTIVO;
+    const todayCashExpenses =
+      todaySummary.cashFlow.expensesByPaymentMethod.EFECTIVO;
+
     return {
       today: {
+        cashSales: todayCashSales,
+        cashExpenses: todayCashExpenses,
+        cashOnHand: todayCashSales - todayCashExpenses,
         accruedSales: todaySummary.accrued.totalSalesAmount,
         salesCount: todaySummary.accrued.salesCount,
         grossProfit: todaySummary.accrued.grossProfit,
@@ -419,7 +491,10 @@ export class ReportsService {
         nequiAccount: s.nequiAccount,
         fromLayawayCustomer: s.layaway?.customerName ?? null,
         itemsSummary: s.items
-          .map((i) => `${i.productVariant.product.name} (${i.productVariant.size} x${i.quantity})`)
+          .map(
+            (i) =>
+              `${i.productVariant.product.name} (${i.productVariant.size} x${i.quantity})`,
+          )
           .join(', '),
       })),
     };

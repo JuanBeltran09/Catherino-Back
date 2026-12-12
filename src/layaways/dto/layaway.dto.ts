@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { LayawayStatus } from '@prisma/client';
+import { LayawayStatus, PaymentMethod } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
@@ -40,6 +40,23 @@ export class LayawayItemInputDto {
   agreedUnitPrice: number;
 }
 
+export class LayawayPaymentSplitDto {
+  @ApiProperty({ example: 20000 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(1, { message: 'Cada parte del abono mixto debe ser mayor a cero.' })
+  amount: number;
+
+  @ApiProperty({ enum: DIRECT_PAYMENT_METHODS })
+  @IsIn(DIRECT_PAYMENT_METHODS)
+  paymentMethod: DirectPaymentMethod;
+
+  @ApiPropertyOptional({ example: 'Nequi Sebas' })
+  @IsOptional()
+  @IsString()
+  nequiAccount?: string;
+}
+
 export class CreateLayawayDto {
   @ApiProperty({ example: 'Carlos Gómez' })
   @IsString()
@@ -58,15 +75,22 @@ export class CreateLayawayDto {
   @Min(0)
   initialPayment?: number;
 
-  @ApiPropertyOptional({ enum: DIRECT_PAYMENT_METHODS })
+  @ApiPropertyOptional({ enum: PaymentMethod })
   @IsOptional()
-  @IsIn(DIRECT_PAYMENT_METHODS)
-  paymentMethod?: DirectPaymentMethod;
+  @IsEnum(PaymentMethod)
+  paymentMethod?: PaymentMethod;
 
   @ApiPropertyOptional({ example: 'Nequi Sebas' })
   @IsOptional()
   @IsString()
   nequiAccount?: string;
+
+  @ApiPropertyOptional({ type: [LayawayPaymentSplitDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => LayawayPaymentSplitDto)
+  initialPayments?: LayawayPaymentSplitDto[];
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -93,14 +117,21 @@ export class AddLayawayPaymentDto {
   @Min(1, { message: 'El abono debe ser mayor a cero.' })
   amount: number;
 
-  @ApiProperty({ enum: DIRECT_PAYMENT_METHODS })
-  @IsIn(DIRECT_PAYMENT_METHODS)
-  paymentMethod: DirectPaymentMethod;
+  @ApiProperty({ enum: PaymentMethod })
+  @IsEnum(PaymentMethod)
+  paymentMethod: PaymentMethod;
 
   @ApiPropertyOptional({ example: 'Nequi Flor' })
   @IsOptional()
   @IsString()
   nequiAccount?: string;
+
+  @ApiPropertyOptional({ type: [LayawayPaymentSplitDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => LayawayPaymentSplitDto)
+  payments?: LayawayPaymentSplitDto[];
 
   @ApiPropertyOptional()
   @IsOptional()

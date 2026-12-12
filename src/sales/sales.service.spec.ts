@@ -68,6 +68,14 @@ describe('SalesService', () => {
     tx.sale.create.mockImplementation(({ data }: { data: Record<string, unknown> }) => ({
       id: 'sale-1',
       ...data,
+      payments: [
+        {
+          id: 'sp-1',
+          amount: new Prisma.Decimal(50000),
+          paymentMethod: 'NEQUI',
+          nequiAccount: 'Nequi Sebas',
+        },
+      ],
       items: [
         {
           productVariantId: 'v1',
@@ -91,5 +99,54 @@ describe('SalesService', () => {
     expect(result.totalCost).toBe(20000);
     expect(result.totalProfit).toBe(30000);
     expect(result.nequiAccount).toBe('Nequi Sebas');
+  });
+
+  it('supports MIXTO sales with split payments totaling the sale amount', async () => {
+    const { prisma, tx } = createMockPrisma();
+    tx.productVariant.findUnique.mockResolvedValue({
+      id: 'v1',
+      size: 'M',
+      stock: 5,
+      active: true,
+      purchasePrice: new Prisma.Decimal(30000),
+      product: { id: 'p1', name: 'Camisa', active: true },
+    });
+    tx.productVariant.updateMany.mockResolvedValue({ count: 1 });
+    tx.sale.create.mockResolvedValue({
+      id: 'sale-mix',
+      totalAmount: new Prisma.Decimal(80000),
+      totalCost: new Prisma.Decimal(30000),
+      totalProfit: new Prisma.Decimal(50000),
+      paymentMethod: 'MIXTO',
+      nequiAccount: null,
+      payments: [
+        {
+          id: 'sp1',
+          amount: new Prisma.Decimal(50000),
+          paymentMethod: 'EFECTIVO',
+          nequiAccount: null,
+        },
+        {
+          id: 'sp2',
+          amount: new Prisma.Decimal(30000),
+          paymentMethod: 'NEQUI',
+          nequiAccount: 'Nequi Sebas',
+        },
+      ],
+      items: [],
+    });
+
+    const service = new SalesService(prisma as never);
+    const res = await service.create({
+      paymentMethod: 'MIXTO',
+      payments: [
+        { amount: 50000, paymentMethod: 'EFECTIVO' },
+        { amount: 30000, paymentMethod: 'NEQUI', nequiAccount: 'Nequi Sebas' },
+      ],
+      items: [{ productVariantId: 'v1', quantity: 1, unitSalePrice: 80000 }],
+    });
+
+    expect(res.paymentMethod).toBe('MIXTO');
+    expect(res.payments).toHaveLength(2);
   });
 });

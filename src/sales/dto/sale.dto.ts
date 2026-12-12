@@ -21,6 +21,25 @@ import {
 } from '../../common/constants/payment-method';
 import { DateRangeQueryDto } from '../../common/dto/date-range.dto';
 
+export class SalePaymentSplitDto {
+  @ApiProperty({ example: 50000 })
+  @Type(() => Number)
+  @IsNumber()
+  @Min(1, { message: 'Cada parte del pago mixto debe ser mayor a cero.' })
+  amount: number;
+
+  @ApiProperty({ enum: DIRECT_PAYMENT_METHODS })
+  @IsIn(DIRECT_PAYMENT_METHODS, {
+    message: 'Cada parte del pago mixto debe ser EFECTIVO, TARJETA o NEQUI.',
+  })
+  paymentMethod: DirectPaymentMethod;
+
+  @ApiPropertyOptional({ example: 'Nequi Sebas' })
+  @IsOptional()
+  @IsString()
+  nequiAccount?: string;
+}
+
 export class SaleItemInputDto {
   @ApiProperty()
   @IsString()
@@ -41,16 +60,26 @@ export class SaleItemInputDto {
 }
 
 export class CreateSaleDto {
-  @ApiProperty({ enum: DIRECT_PAYMENT_METHODS })
-  @IsIn(DIRECT_PAYMENT_METHODS, {
-    message: 'El método de pago debe ser EFECTIVO, TARJETA o NEQUI.',
+  @ApiProperty({ enum: PaymentMethod })
+  @IsEnum(PaymentMethod, {
+    message: 'El método de pago debe ser EFECTIVO, TARJETA, NEQUI o MIXTO.',
   })
-  paymentMethod: DirectPaymentMethod;
+  paymentMethod: PaymentMethod;
 
   @ApiPropertyOptional({ example: 'Nequi Sebas' })
   @IsOptional()
   @IsString()
   nequiAccount?: string;
+
+  @ApiPropertyOptional({
+    type: [SalePaymentSplitDto],
+    description: 'Requerido cuando paymentMethod es MIXTO',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => SalePaymentSplitDto)
+  payments?: SalePaymentSplitDto[];
 
   @ApiPropertyOptional()
   @IsOptional()

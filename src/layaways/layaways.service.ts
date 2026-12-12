@@ -141,18 +141,72 @@ export class LayawaysService {
     };
   }
 
+  private resolvePaymentEntries(
+    amount: number,
+    paymentMethod: PaymentMethod | undefined,
+    nequiAccount: string | undefined,
+    splits:
+      | Array<{
+          amount: number;
+          paymentMethod: string;
+          nequiAccount?: string;
+        }>
+      | undefined,
+    paidAt: Date,
+    notes: string | null,
+  ) {
+    if (paymentMethod === PaymentMethod.MIXTO) {
+      if (!splits || splits.length < 2) {
+        throw new BadRequestException(
+          'Para pago mixto debes agregar al menos dos partes de pago.',
+        );
+      }
+      const sum = splits.reduce((acc, s) => acc + Number(s.amount), 0);
+      if (Math.abs(sum - amount) > 0.5) {
+        throw new BadRequestException(
+          `La suma del abono mixto ($${sum}) debe coincidir con el monto del abono ($${amount}).`,
+        );
+      }
+      return splits.map((s) => ({
+        amount: new Prisma.Decimal(s.amount),
+        paymentMethod: s.paymentMethod as PaymentMethod,
+        nequiAccount: assertNequiAccount(s.paymentMethod, s.nequiAccount),
+        paidAt,
+        notes,
+      }));
+    }
+
+    if (!paymentMethod) {
+      throw new BadRequestException(
+        'Debes indicar el método de pago para el abono.',
+      );
+    }
+
+    return [
+      {
+        amount: new Prisma.Decimal(amount),
+        paymentMethod,
+        nequiAccount: assertNequiAccount(paymentMethod, nequiAccount),
+        paidAt,
+        notes,
+      },
+    ];
+  }
+
   async create(dto: CreateLayawayDto) {
     const initialPayment = dto.initialPayment ?? 0;
 
-    let normalizedNequi: string | null = null;
-    if (initialPayment > 0) {
-      if (!dto.paymentMethod) {
-        throw new BadRequestException(
-          'Debes indicar el método de pago para el abono inicial.',
-        );
-      }
-      normalizedNequi = assertNequiAccount(dto.paymentMethod, dto.nequiAccount);
-    }
+    const initialPaymentEntries =
+      initialPayment > 0
+        ? this.resolvePaymentEntries(
+            initialPayment,
+            dto.paymentMethod,
+            dto.nequiAccount,
+            dto.initialPayments,
+            new Date(),
+            'Abono inicial',
+          )
+        : [];
 
     const totalAmount = dto.items.reduce(
       (sum, item) => sum + Number(item.agreedUnitPrice) * item.quantity,
@@ -165,208 +219,199 @@ export class LayawaysService {
       );
     }
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      const layawayItems: Array<{
-        productVariantId: string;
-        quantity: number;
-        agreedUnitPrice: Prisma.Decimal;
-        unitCostSnapshot: Prisma.Decimal;
-      }> = [];
+    const created = await this.prisma.$transaction(
+      async (tx) => {
+        const layawayItems: Array<{
+          productVariantId: string;
+          quantity: number;
+          agreedUnitPrice: Prisma.Decimal;
+          unitCostSnapshot: Prisma.Decimal;
+        }> = [];
 
-      for (const item of dto.items) {
-        const variant = await tx.productVariant.findUnique({
-          where: { id: item.productVariantId },
-          include: { product: true },
-        });
-        if (!variant || !variant.active || !variant.product.active) {
-          throw new NotFoundException(
-            'La variante de producto seleccionada no existe o está inactiva.',
-          );
+        for (const item of dto.items) {
+          const variant = await tx.productVariant.findUnique({
+            where: { id: item.productVariantId },
+            include: { product: true },
+          });
+          if (!variant || !variant.active || !variant.product.active) {
+            throw new NotFoundException(
+              'La variante de producto seleccionada no existe o está inactiva.',
+            );
+          }
+
+          const reserved = await tx.productVariant.updateMany({
+            where: {
+              id: item.productVariantId,
+              active: true,
+              stock: { gte: item.quantity },
+            },
+            data: {
+              stock: { decrement: item.quantity },
+              reservedStock: { increment: item.quantity },
+            },
+          });
+
+          if (reserved.count === 0) {
+            throw new ConflictException(
+              `Stock insuficiente para apartar "${variant.product.name}" (Talla ${variant.size}). Disponible: ${variant.stock}.`,
+            );
+          }
+
+          layawayItems.push({
+            productVariantId: variant.id,
+            quantity: item.quantity,
+            agreedUnitPrice: new Prisma.Decimal(item.agreedUnitPrice),
+            unitCostSnapshot: variant.purchasePrice,
+          });
         }
 
-        // Reserva atómica: mueve de stock disponible a reservedStock
-        const reserved = await tx.productVariant.updateMany({
-          where: {
-            id: item.productVariantId,
-            active: true,
-            stock: { gte: item.quantity },
-          },
+        return tx.layaway.create({
           data: {
-            stock: { decrement: item.quantity },
-            reservedStock: { increment: item.quantity },
+            customerName: dto.customerName.trim(),
+            customerPhone: dto.customerPhone?.trim() || null,
+            totalAmount: new Prisma.Decimal(totalAmount),
+            paidAmount: new Prisma.Decimal(initialPayment),
+            status: LayawayStatus.ACTIVO,
+            expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
+            notes: dto.notes?.trim() || null,
+            items: { create: layawayItems },
+            ...(initialPaymentEntries.length > 0
+              ? { payments: { create: initialPaymentEntries } }
+              : {}),
           },
-        });
-
-        if (reserved.count === 0) {
-          throw new ConflictException(
-            `Stock insuficiente para apartar "${variant.product.name}" (Talla ${variant.size}). Disponible: ${variant.stock}.`,
-          );
-        }
-
-        layawayItems.push({
-          productVariantId: variant.id,
-          quantity: item.quantity,
-          agreedUnitPrice: new Prisma.Decimal(item.agreedUnitPrice),
-          unitCostSnapshot: variant.purchasePrice,
-        });
-      }
-
-      return tx.layaway.create({
-        data: {
-          customerName: dto.customerName.trim(),
-          customerPhone: dto.customerPhone?.trim() || null,
-          totalAmount: new Prisma.Decimal(totalAmount),
-          paidAmount: new Prisma.Decimal(initialPayment),
-          status: LayawayStatus.ACTIVO,
-          expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
-          notes: dto.notes?.trim() || null,
-          items: { create: layawayItems },
-          ...(initialPayment > 0 && dto.paymentMethod
-            ? {
-                payments: {
-                  create: {
-                    amount: new Prisma.Decimal(initialPayment),
-                    paymentMethod: dto.paymentMethod as PaymentMethod,
-                    nequiAccount: normalizedNequi,
-                    notes: 'Abono inicial',
+          include: {
+            items: {
+              include: {
+                productVariant: {
+                  include: {
+                    product: { include: { brand: true, category: true } },
                   },
-                },
-              }
-            : {}),
-        },
-        include: {
-          items: {
-            include: {
-              productVariant: {
-                include: {
-                  product: { include: { brand: true, category: true } },
                 },
               },
             },
+            payments: { orderBy: { paidAt: 'asc' } },
           },
-          payments: { orderBy: { paidAt: 'asc' } },
-        },
-      });
-    }, { maxWait: 10000, timeout: 30000 });
+        });
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
 
     return this.mapLayaway(created);
   }
 
   async addPayment(id: string, dto: AddLayawayPaymentDto) {
-    const normalizedNequi = assertNequiAccount(
+    const entries = this.resolvePaymentEntries(
+      dto.amount,
       dto.paymentMethod,
       dto.nequiAccount,
+      dto.payments,
+      dto.paidAt ? new Date(dto.paidAt) : new Date(),
+      dto.notes?.trim() || null,
     );
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const layaway = await tx.layaway.findUnique({ where: { id } });
-      if (!layaway) {
-        throw new NotFoundException('Apartado no encontrado.');
-      }
-      if (layaway.status !== LayawayStatus.ACTIVO) {
-        throw new BadRequestException(
-          'Solo se pueden registrar abonos en apartados activos.',
-        );
-      }
+    const updated = await this.prisma.$transaction(
+      async (tx) => {
+        const layaway = await tx.layaway.findUnique({ where: { id } });
+        if (!layaway) {
+          throw new NotFoundException('Apartado no encontrado.');
+        }
+        if (layaway.status !== LayawayStatus.ACTIVO) {
+          throw new BadRequestException(
+            'Solo se pueden registrar abonos en apartados activos.',
+          );
+        }
 
-      const total = Number(layaway.totalAmount);
-      const currentPaid = Number(layaway.paidAmount);
-      const nextPaid = currentPaid + Number(dto.amount);
+        const total = Number(layaway.totalAmount);
+        const currentPaid = Number(layaway.paidAmount);
+        const nextPaid = currentPaid + Number(dto.amount);
 
-      if (nextPaid > total + 0.001) {
-        throw new BadRequestException(
-          `El abono ($${dto.amount}) supera el saldo pendiente ($${Math.max(0, total - currentPaid)}).`,
-        );
-      }
+        if (nextPaid > total + 0.001) {
+          throw new BadRequestException(
+            `El abono ($${dto.amount}) supera el saldo pendiente ($${Math.max(0, total - currentPaid)}).`,
+          );
+        }
 
-      await tx.layawayPayment.create({
-        data: {
-          layawayId: id,
-          amount: new Prisma.Decimal(dto.amount),
-          paymentMethod: dto.paymentMethod as PaymentMethod,
-          nequiAccount: normalizedNequi,
-          paidAt: dto.paidAt ? new Date(dto.paidAt) : new Date(),
-          notes: dto.notes?.trim() || null,
-        },
-      });
+        for (const entry of entries) {
+          await tx.layawayPayment.create({
+            data: { layawayId: id, ...entry },
+          });
+        }
 
-      return tx.layaway.update({
-        where: { id },
-        data: { paidAmount: new Prisma.Decimal(nextPaid) },
-        include: {
-          items: {
-            include: {
-              productVariant: {
-                include: {
-                  product: { include: { brand: true, category: true } },
+        return tx.layaway.update({
+          where: { id },
+          data: { paidAmount: new Prisma.Decimal(nextPaid) },
+          include: {
+            items: {
+              include: {
+                productVariant: {
+                  include: {
+                    product: { include: { brand: true, category: true } },
+                  },
                 },
               },
             },
+            payments: { orderBy: { paidAt: 'asc' } },
           },
-          payments: { orderBy: { paidAt: 'asc' } },
-        },
-      });
-    });
+        });
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
 
     return this.mapLayaway(updated);
   }
 
   async complete(id: string, dto: CompleteLayawayDto = {}) {
-    if (dto.finalPayment) {
-      assertNequiAccount(
-        dto.finalPayment.paymentMethod,
-        dto.finalPayment.nequiAccount,
-      );
-    }
-
-    const completed = await this.prisma.$transaction(async (tx) => {
-      const layaway = await tx.layaway.findUnique({
-        where: { id },
-        include: {
-          items: true,
-          payments: { orderBy: { paidAt: 'asc' } },
-        },
-      });
-
-      if (!layaway) {
-        throw new NotFoundException('Apartado no encontrado.');
-      }
-      if (layaway.status !== LayawayStatus.ACTIVO) {
-        throw new BadRequestException(
-          'Este apartado no se encuentra activo para retiro.',
-        );
-      }
-
-      let currentPaid = Number(layaway.paidAmount);
-      const totalAmount = Number(layaway.totalAmount);
-      const allPayments = [...layaway.payments];
-
-      if (dto.finalPayment) {
-        const finalAmount = Number(dto.finalPayment.amount);
-        if (currentPaid + finalAmount > totalAmount + 0.001) {
-          throw new BadRequestException(
-            'El abono final supera el saldo pendiente del apartado.',
-          );
-        }
-        const normalizedFinalNequi = assertNequiAccount(
+    const finalEntries = dto.finalPayment
+      ? this.resolvePaymentEntries(
+          dto.finalPayment.amount,
           dto.finalPayment.paymentMethod,
           dto.finalPayment.nequiAccount,
-        );
-        const createdPayment = await tx.layawayPayment.create({
-          data: {
-            layawayId: id,
-            amount: new Prisma.Decimal(finalAmount),
-            paymentMethod: dto.finalPayment.paymentMethod as PaymentMethod,
-            nequiAccount: normalizedFinalNequi,
-            paidAt: dto.finalPayment.paidAt
-              ? new Date(dto.finalPayment.paidAt)
-              : new Date(),
-            notes: dto.finalPayment.notes?.trim() || 'Pago final de retiro',
+          dto.finalPayment.payments,
+          dto.finalPayment.paidAt
+            ? new Date(dto.finalPayment.paidAt)
+            : new Date(),
+          dto.finalPayment.notes?.trim() || 'Pago final de retiro',
+        )
+      : [];
+
+    const completed = await this.prisma.$transaction(
+      async (tx) => {
+        const layaway = await tx.layaway.findUnique({
+          where: { id },
+          include: {
+            items: true,
+            payments: { orderBy: { paidAt: 'asc' } },
           },
         });
-        allPayments.push(createdPayment);
-        currentPaid += finalAmount;
-      }
+
+        if (!layaway) {
+          throw new NotFoundException('Apartado no encontrado.');
+        }
+        if (layaway.status !== LayawayStatus.ACTIVO) {
+          throw new BadRequestException(
+            'Este apartado no se encuentra activo para retiro.',
+          );
+        }
+
+        let currentPaid = Number(layaway.paidAmount);
+        const totalAmount = Number(layaway.totalAmount);
+        const allPayments = [...layaway.payments];
+
+        if (dto.finalPayment) {
+          const finalAmount = Number(dto.finalPayment.amount);
+          if (currentPaid + finalAmount > totalAmount + 0.001) {
+            throw new BadRequestException(
+              'El abono final supera el saldo pendiente del apartado.',
+            );
+          }
+          for (const entry of finalEntries) {
+            const createdPayment = await tx.layawayPayment.create({
+              data: { layawayId: id, ...entry },
+            });
+            allPayments.push(createdPayment);
+          }
+          currentPaid += finalAmount;
+        }
 
       if (currentPaid < totalAmount - 0.01) {
         throw new BadRequestException(
