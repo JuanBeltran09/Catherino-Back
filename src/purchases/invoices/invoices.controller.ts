@@ -11,6 +11,7 @@ import { ApiTags } from '@nestjs/swagger';
 import {
   CreateInvoiceDto,
   InvoiceFilterQueryDto,
+  UpdateInvoiceDto,
   UpdateInvoiceStatusDto,
 } from './dto/invoice.dto';
 import { InvoicesService } from './invoices.service';
@@ -33,6 +34,11 @@ export class InvoicesController {
   @Post()
   create(@Body() dto: CreateInvoiceDto) {
     return this.invoicesService.create(dto);
+  }
+
+  @Patch(':id')
+  update(@Param('id') id: string, @Body() dto: UpdateInvoiceDto) {
+    return this.invoicesService.update(id, dto);
   }
 
   @Patch(':id/status')

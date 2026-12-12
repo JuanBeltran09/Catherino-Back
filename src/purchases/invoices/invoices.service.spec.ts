@@ -1,4 +1,5 @@
-import { Prisma } from '@prisma/client';
+import { ConflictException } from '@nestjs/common';
+import { InvoiceStatus, Prisma } from '@prisma/client';
 import { InvoicesService } from './invoices.service';
 
 describe('InvoicesService', () => {
@@ -20,6 +21,11 @@ describe('InvoicesService', () => {
       },
       purchaseInvoice: {
         create: jest.fn(),
+        findUnique: jest.fn(),
+        update: jest.fn(),
+      },
+      purchaseInvoiceItem: {
+        deleteMany: jest.fn(),
       },
     };
 
@@ -159,5 +165,114 @@ describe('InvoicesService', () => {
       }),
     );
     expect(tx.productVariant.create).not.toHaveBeenCalled();
+  });
+
+  it('reconciles net stock delta when editing an invoice quantity', async () => {
+    const { prisma, tx } = createMockPrisma();
+    prisma.brand.findUnique.mockResolvedValue({ id: 'brand-1', name: 'Naga' });
+    tx.purchaseInvoice.findUnique.mockResolvedValue({
+      id: 'inv-1',
+      status: InvoiceStatus.PENDIENTE,
+      paidAt: null,
+      issueDate: new Date('2026-12-10'),
+      items: [
+        {
+          id: 'ii-1',
+          productVariantId: 'var-1',
+          quantity: 10,
+          productVariant: {
+            id: 'var-1',
+            size: 'M',
+            product: { id: 'prod-1', name: 'Camisa' },
+          },
+        },
+      ],
+    });
+    tx.product.findUnique.mockResolvedValue({
+      id: 'prod-1',
+      name: 'Camisa',
+      minSalePrice: new Prisma.Decimal(50000),
+      salePrice: new Prisma.Decimal(70000),
+    });
+    tx.product.update.mockResolvedValue({ id: 'prod-1' });
+    tx.productVariant.findUnique.mockResolvedValue({ id: 'var-1' });
+    tx.productVariant.updateMany.mockResolvedValue({ count: 1 });
+    tx.purchaseInvoiceItem.deleteMany.mockResolvedValue({ count: 1 });
+    tx.purchaseInvoice.update.mockResolvedValue({
+      id: 'inv-1',
+      invoiceNumber: 'FAC-001-EDIT',
+      totalAmount: new Prisma.Decimal(320000),
+      items: [],
+    });
+
+    const service = new InvoicesService(prisma as never);
+    const updated = await service.update('inv-1', {
+      invoiceNumber: 'FAC-001-EDIT',
+      brandId: 'brand-1',
+      dueDate: '2027-01-20',
+      items: [
+        {
+          productId: 'prod-1',
+          unitCost: 40000,
+          sizes: [{ size: 'M', quantity: 8 }],
+        },
+      ],
+    });
+
+    // Delta neto: 8 - 10 = -2 -> solo descuenta 2 unidades
+    expect(tx.productVariant.updateMany).toHaveBeenCalledWith({
+      where: { id: 'var-1', stock: { gte: 2 } },
+      data: { stock: { decrement: 2 } },
+    });
+    expect(updated.invoiceNumber).toBe('FAC-001-EDIT');
+  });
+
+  it('throws 409 Conflict if editing an invoice would cause negative stock', async () => {
+    const { prisma, tx } = createMockPrisma();
+    prisma.brand.findUnique.mockResolvedValue({ id: 'brand-1', name: 'Naga' });
+    tx.purchaseInvoice.findUnique.mockResolvedValue({
+      id: 'inv-1',
+      status: InvoiceStatus.PENDIENTE,
+      paidAt: null,
+      issueDate: new Date('2026-12-10'),
+      items: [
+        {
+          id: 'ii-1',
+          productVariantId: 'var-1',
+          quantity: 10,
+          productVariant: {
+            id: 'var-1',
+            size: 'M',
+            product: { id: 'prod-1', name: 'Camisa' },
+          },
+        },
+      ],
+    });
+    tx.product.findUnique.mockResolvedValue({
+      id: 'prod-1',
+      name: 'Camisa',
+      minSalePrice: new Prisma.Decimal(50000),
+      salePrice: new Prisma.Decimal(70000),
+    });
+    tx.product.update.mockResolvedValue({ id: 'prod-1' });
+    tx.productVariant.findUnique.mockResolvedValue({ id: 'var-1' });
+    // Ya se vendieron unidades y no alcanza el stock disponible para reducir 7
+    tx.productVariant.updateMany.mockResolvedValue({ count: 0 });
+
+    const service = new InvoicesService(prisma as never);
+    await expect(
+      service.update('inv-1', {
+        invoiceNumber: 'FAC-001',
+        brandId: 'brand-1',
+        dueDate: '2027-01-20',
+        items: [
+          {
+            productId: 'prod-1',
+            unitCost: 40000,
+            sizes: [{ size: 'M', quantity: 3 }],
+          },
+        ],
+      }),
+    ).rejects.toThrow(ConflictException);
   });
 });

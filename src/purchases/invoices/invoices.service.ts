@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -8,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   CreateInvoiceDto,
   InvoiceFilterQueryDto,
+  UpdateInvoiceDto,
   UpdateInvoiceStatusDto,
 } from './dto/invoice.dto';
 
@@ -313,6 +315,282 @@ export class InvoicesService {
     });
 
     return this.mapInvoice(createdInvoice);
+  }
+
+  async update(id: string, dto: UpdateInvoiceDto) {
+    const brand = await this.prisma.brand.findUnique({
+      where: { id: dto.brandId },
+    });
+    if (!brand) {
+      throw new BadRequestException('La marca de la factura no existe.');
+    }
+
+    const updatedInvoice = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.purchaseInvoice.findUnique({
+        where: { id },
+        include: {
+          items: {
+            include: {
+              productVariant: {
+                include: { product: true },
+              },
+            },
+          },
+        },
+      });
+      if (!existing) {
+        throw new NotFoundException('Factura no encontrada.');
+      }
+
+      const oldQtyByVariant = new Map<string, number>();
+      const variantLabelMap = new Map<string, string>();
+      for (const oldItem of existing.items) {
+        oldQtyByVariant.set(
+          oldItem.productVariantId,
+          (oldQtyByVariant.get(oldItem.productVariantId) ?? 0) +
+            oldItem.quantity,
+        );
+        variantLabelMap.set(
+          oldItem.productVariantId,
+          `${oldItem.productVariant.product.name} (Talla ${oldItem.productVariant.size})`,
+        );
+      }
+
+      const newQtyByVariant = new Map<string, number>();
+      const newItemsToCreate: Array<{
+        productVariantId: string;
+        quantity: number;
+        unitCost: Prisma.Decimal;
+        subtotal: Prisma.Decimal;
+      }> = [];
+      let computedTotal = 0;
+
+      for (const item of dto.items) {
+        if (!item.productId && !item.newProduct) {
+          throw new BadRequestException(
+            'Cada ítem de la factura debe indicar un producto existente o los datos de un producto nuevo.',
+          );
+        }
+
+        let productId: string;
+        const unitCostDec = new Prisma.Decimal(item.unitCost);
+
+        if (item.newProduct) {
+          if (item.newProduct.minSalePrice > item.newProduct.salePrice) {
+            throw new BadRequestException(
+              `En "${item.newProduct.name}", el precio mínimo no puede superar el precio de venta.`,
+            );
+          }
+
+          const category = await tx.category.findUnique({
+            where: { id: item.newProduct.categoryId },
+          });
+          if (!category) {
+            throw new BadRequestException(
+              `Categoría inválida para el producto "${item.newProduct.name}".`,
+            );
+          }
+
+          const newProd = await tx.product.create({
+            data: {
+              code: item.newProduct.code?.trim() || null,
+              name: item.newProduct.name.trim(),
+              categoryId: item.newProduct.categoryId,
+              brandId: dto.brandId,
+              color: item.newProduct.color?.trim() || null,
+              description: item.newProduct.description?.trim() || null,
+              purchasePrice: unitCostDec,
+              minSalePrice: new Prisma.Decimal(item.newProduct.minSalePrice),
+              salePrice: new Prisma.Decimal(item.newProduct.salePrice),
+            },
+          });
+          productId = newProd.id;
+        } else {
+          const existingProduct = await tx.product.findUnique({
+            where: { id: item.productId },
+          });
+          if (!existingProduct) {
+            throw new NotFoundException(
+              `El producto (${item.productId}) no existe.`,
+            );
+          }
+          const nextMin =
+            item.minSalePrice ?? Number(existingProduct.minSalePrice);
+          const nextSale = item.salePrice ?? Number(existingProduct.salePrice);
+          if (nextMin > nextSale) {
+            throw new BadRequestException(
+              `En "${existingProduct.name}", el precio mínimo no puede superar el precio de venta.`,
+            );
+          }
+
+          await tx.product.update({
+            where: { id: existingProduct.id },
+            data: {
+              purchasePrice: unitCostDec,
+              active: true,
+              ...(item.minSalePrice !== undefined
+                ? { minSalePrice: new Prisma.Decimal(item.minSalePrice) }
+                : {}),
+              ...(item.salePrice !== undefined
+                ? { salePrice: new Prisma.Decimal(item.salePrice) }
+                : {}),
+            },
+          });
+          productId = existingProduct.id;
+        }
+
+        for (const sq of item.sizes) {
+          const cleanSize = sq.size.trim();
+          const existingSameCost = await tx.productVariant.findUnique({
+            where: {
+              productId_size_purchasePrice: {
+                productId,
+                size: cleanSize,
+                purchasePrice: unitCostDec,
+              },
+            },
+          });
+
+          let variantId: string;
+          if (existingSameCost) {
+            variantId = existingSameCost.id;
+            if (item.minSalePrice !== undefined || item.salePrice !== undefined) {
+              await tx.productVariant.update({
+                where: { id: variantId },
+                data: {
+                  active: true,
+                  ...(item.minSalePrice !== undefined
+                    ? { minSalePrice: new Prisma.Decimal(item.minSalePrice) }
+                    : {}),
+                  ...(item.salePrice !== undefined
+                    ? { salePrice: new Prisma.Decimal(item.salePrice) }
+                    : {}),
+                },
+              });
+            }
+          } else {
+            await tx.productVariant.updateMany({
+              where: {
+                productId,
+                size: cleanSize,
+                stock: 0,
+                reservedStock: 0,
+                active: true,
+              },
+              data: { active: false },
+            });
+
+            const createdVariant = await tx.productVariant.create({
+              data: {
+                productId,
+                size: cleanSize,
+                purchasePrice: unitCostDec,
+                stock: 0,
+                reservedStock: 0,
+                active: true,
+                ...(item.minSalePrice !== undefined
+                  ? { minSalePrice: new Prisma.Decimal(item.minSalePrice) }
+                  : {}),
+                ...(item.salePrice !== undefined
+                  ? { salePrice: new Prisma.Decimal(item.salePrice) }
+                  : {}),
+              },
+            });
+            variantId = createdVariant.id;
+          }
+
+          newQtyByVariant.set(
+            variantId,
+            (newQtyByVariant.get(variantId) ?? 0) + sq.quantity,
+          );
+
+          const subtotalNum = Number(item.unitCost) * sq.quantity;
+          computedTotal += subtotalNum;
+
+          newItemsToCreate.push({
+            productVariantId: variantId,
+            quantity: sq.quantity,
+            unitCost: unitCostDec,
+            subtotal: new Prisma.Decimal(subtotalNum),
+          });
+        }
+      }
+
+      // Reconciliar deltas netos de stock atómicamente
+      const allVariantIds = new Set([
+        ...oldQtyByVariant.keys(),
+        ...newQtyByVariant.keys(),
+      ]);
+
+      for (const variantId of allVariantIds) {
+        const oldQty = oldQtyByVariant.get(variantId) ?? 0;
+        const newQty = newQtyByVariant.get(variantId) ?? 0;
+        const delta = newQty - oldQty;
+
+        if (delta > 0) {
+          await tx.productVariant.update({
+            where: { id: variantId },
+            data: { stock: { increment: delta }, active: true },
+          });
+        } else if (delta < 0) {
+          const toRemove = Math.abs(delta);
+          const decremented = await tx.productVariant.updateMany({
+            where: { id: variantId, stock: { gte: toRemove } },
+            data: { stock: { decrement: toRemove } },
+          });
+          if (decremented.count === 0) {
+            const label = variantLabelMap.get(variantId) ?? variantId;
+            throw new ConflictException(
+              `No se puede reducir o quitar "${label}" porque parte de ese lote ya fue vendido o apartado.`,
+            );
+          }
+        }
+      }
+
+      await tx.purchaseInvoiceItem.deleteMany({
+        where: { invoiceId: id },
+      });
+
+      const nextStatus = dto.status ?? existing.status;
+      const nextPaidAt =
+        nextStatus === InvoiceStatus.PAGADA
+          ? (existing.paidAt ?? new Date())
+          : null;
+      const finalTotal = dto.totalAmount ?? computedTotal;
+
+      return tx.purchaseInvoice.update({
+        where: { id },
+        data: {
+          invoiceNumber: dto.invoiceNumber.trim(),
+          brandId: dto.brandId,
+          totalAmount: new Prisma.Decimal(finalTotal),
+          issueDate: dto.issueDate
+            ? new Date(dto.issueDate)
+            : existing.issueDate,
+          dueDate: new Date(dto.dueDate),
+          status: nextStatus,
+          paidAt: nextPaidAt,
+          notes: dto.notes?.trim() || null,
+          items: {
+            create: newItemsToCreate,
+          },
+        },
+        include: {
+          brand: true,
+          items: {
+            include: {
+              productVariant: {
+                include: {
+                  product: { include: { category: true, brand: true } },
+                },
+              },
+            },
+          },
+        },
+      });
+    });
+
+    return this.mapInvoice(updatedInvoice);
   }
 
   async updateStatus(id: string, dto: UpdateInvoiceStatusDto) {

@@ -154,6 +154,8 @@ export class CreateInvoiceDto {
   items: InvoiceItemInputDto[];
 }
 
+export class UpdateInvoiceDto extends CreateInvoiceDto {}
+
 export class UpdateInvoiceStatusDto {
   @ApiProperty({ enum: InvoiceStatus })
   @IsEnum(InvoiceStatus)
