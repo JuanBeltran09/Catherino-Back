@@ -5,6 +5,7 @@ import { CategoriesModule } from './catalog/categories/categories.module';
 import { ProductsModule } from './catalog/products/products.module';
 import { ExpensesModule } from './finance/expenses/expenses.module';
 import { ReportsModule } from './finance/reports/reports.module';
+import { CashTransfersModule } from './finance/transfers/cash-transfers.module';
 import { LayawaysModule } from './layaways/layaways.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { InvoicesModule } from './purchases/invoices/invoices.module';
@@ -21,6 +22,7 @@ import { SalesModule } from './sales/sales.module';
     SalesModule,
     LayawaysModule,
     ExpensesModule,
+    CashTransfersModule,
     ReportsModule,
   ],
 })

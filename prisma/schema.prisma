@@ -280,3 +280,19 @@ model Expense {
   @@index([category, date])
   @@index([nequiAccount, date])
 }
+
+model CashTransfer {
+  id               String        @id @default(cuid())
+  amount           Decimal       @db.Decimal(12, 2)
+  fromMethod       PaymentMethod @default(NEQUI)
+  fromNequiAccount String?
+  toMethod         PaymentMethod @default(EFECTIVO)
+  toNequiAccount   String?
+  date             DateTime      @default(now())
+  notes            String?
+  createdAt        DateTime      @default(now())
+
+  @@index([date])
+  @@index([fromMethod, date])
+  @@index([fromNequiAccount, date])
+}

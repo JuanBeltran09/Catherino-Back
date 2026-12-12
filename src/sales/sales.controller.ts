@@ -8,7 +8,11 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { CreateSaleDto, SalesFilterQueryDto } from './dto/sale.dto';
+import {
+  CreateSaleDto,
+  SalesFilterQueryDto,
+  UpdateSaleDto,
+} from './dto/sale.dto';
 import { SalesService } from './sales.service';
 
 @ApiTags('Sales')
@@ -29,6 +33,11 @@ export class SalesController {
   @Post()
   create(@Body() dto: CreateSaleDto) {
     return this.salesService.create(dto);
+  }
+
+  @Patch(':id')
+  update(@Param('id') id: string, @Body() dto: UpdateSaleDto) {
+    return this.salesService.update(id, dto);
   }
 
   @Patch(':id/cancel')

@@ -17,6 +17,7 @@ export class ReportsService {
       expensesInPeriod,
       refundedLayawaysInPeriod,
       activeLayaways,
+      transfersInPeriod,
     ] = await Promise.all([
       this.prisma.sale.findMany({
         where: {
@@ -71,6 +72,10 @@ export class ReportsService {
       this.prisma.layaway.findMany({
         where: { status: LayawayStatus.ACTIVO },
         include: { items: { select: { quantity: true } } },
+      }),
+      this.prisma.cashTransfer.findMany({
+        where: { date: { gte: start, lte: end } },
+        orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
       }),
     ]);
 
@@ -274,6 +279,22 @@ export class ReportsService {
       0,
     );
 
+    // Aplicar transferencias internas (ej. Retiro Nequi -> Efectivo):
+    // no alteran ventas ni total de caja, solo mueven saldo entre cuentas
+    let totalTransferredToCash = 0;
+    for (const tr of transfersInPeriod) {
+      const amt = Number(tr.amount);
+      if (
+        tr.fromMethod === PaymentMethod.NEQUI &&
+        tr.toMethod === PaymentMethod.EFECTIVO
+      ) {
+        cashByMethod.NEQUI -= amt;
+        cashByMethod.EFECTIVO += amt;
+        totalTransferredToCash += amt;
+        addMapAmount(cashNequiMap, tr.fromNequiAccount, -amt);
+      }
+    }
+
     const totalSalesAmount = directSalesAmount + withdrawnLayawaysAmount;
     const netProfit = grossProfit - totalExpenses;
     const grossMarginPct =
@@ -334,6 +355,11 @@ export class ReportsService {
         expensesByPaymentMethod: expensesByMethod,
         byNequiAccount: toSortedNequiList(cashNequiMap),
         expensesByNequiAccount: toSortedNequiList(expensesNequiMap),
+        totalTransferredToCash,
+        transfers: transfersInPeriod.map((tr) => ({
+          ...tr,
+          amount: Number(tr.amount),
+        })),
       },
       layawaysFlow: {
         paymentsIn: layawayPaymentsIn,

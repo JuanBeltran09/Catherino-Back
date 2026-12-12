@@ -122,6 +122,20 @@ describe('ReportsService', () => {
             },
           ]),
       },
+      cashTransfer: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'tr-1',
+            amount: new Prisma.Decimal(10000),
+            fromMethod: PaymentMethod.NEQUI,
+            fromNequiAccount: 'Nequi Sebas',
+            toMethod: PaymentMethod.EFECTIVO,
+            toNequiAccount: null,
+            date: today,
+            notes: 'Retiro a caja',
+          },
+        ]),
+      },
     };
 
     const service = new ReportsService(prisma as never);
@@ -130,24 +144,25 @@ describe('ReportsService', () => {
       date: '2026-12-11',
     });
 
-    // Ventas: $50.000 directa + $100.000 apartado retirado = $150.000
+    // Ventas: $50.000 directa + $100.000 apartado retirado = $150.000 (transferencia NO altera ventas ni ganancias)
     expect(summary.accrued.totalSalesAmount).toBe(150000);
     expect(summary.accrued.netProfit).toBe(45000);
 
-    // Flujo de Caja Real hoy incluye venta directa + apartado retirado hoy = $150.000 - $15.000 gastos = $135.000
+    // Flujo de Caja Real hoy: $150.000 - $15.000 gastos = $135.000
     expect(summary.cashFlow.totalCashIn).toBe(150000);
     expect(summary.cashFlow.totalCashOut).toBe(15000);
     expect(summary.cashFlow.netCashFlow).toBe(135000);
-    // Efectivo: $30.000 (venta) + $40.000 (abono apartado retirado) = $70.000
-    // Nequi: $20.000 (Nequi Sebas) + $60.000 (Nequi Flor) = $80.000
+    // Efectivo: $30.000 + $40.000 + $10.000 (retiro de Nequi Sebas) = $80.000
+    // Nequi: $20.000 (Nequi Sebas) - $10.000 (retiro) + $60.000 (Nequi Flor) = $70.000
     expect(summary.cashFlow.byPaymentMethod).toEqual({
-      EFECTIVO: 70000,
+      EFECTIVO: 80000,
       TARJETA: 0,
-      NEQUI: 80000,
+      NEQUI: 70000,
     });
     expect(summary.cashFlow.byNequiAccount).toEqual([
       { account: 'Nequi Flor', total: 60000 },
-      { account: 'Nequi Sebas', total: 20000 },
+      { account: 'Nequi Sebas', total: 10000 },
     ]);
+    expect(summary.cashFlow.totalTransferredToCash).toBe(10000);
   });
 });

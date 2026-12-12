@@ -8,7 +8,11 @@ import { PaymentMethod, Prisma } from '@prisma/client';
 import { assertNequiAccount } from '../common/constants/payment-method';
 import { resolveDateRange } from '../common/utils/date-range.util';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateSaleDto, SalesFilterQueryDto } from './dto/sale.dto';
+import {
+  CreateSaleDto,
+  SalesFilterQueryDto,
+  UpdateSaleDto,
+} from './dto/sale.dto';
 
 @Injectable()
 export class SalesService {
@@ -304,6 +308,229 @@ export class SalesService {
     );
 
     return this.mapSale(created);
+  }
+
+  async update(id: string, dto: UpdateSaleDto) {
+    let normalizedNequi: string | null = null;
+    let normalizedSplits: Array<{
+      amount: Prisma.Decimal;
+      paymentMethod: PaymentMethod;
+      nequiAccount: string | null;
+    }> = [];
+
+    if (dto.paymentMethod === PaymentMethod.MIXTO) {
+      if (!dto.payments || dto.payments.length < 2) {
+        throw new BadRequestException(
+          'Para pago mixto debes agregar al menos dos partes de pago.',
+        );
+      }
+      normalizedSplits = dto.payments.map((split) => ({
+        amount: new Prisma.Decimal(split.amount),
+        paymentMethod: split.paymentMethod as PaymentMethod,
+        nequiAccount: assertNequiAccount(
+          split.paymentMethod,
+          split.nequiAccount,
+        ),
+      }));
+    } else {
+      normalizedNequi = assertNequiAccount(
+        dto.paymentMethod,
+        dto.nequiAccount,
+      );
+    }
+
+    const updated = await this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.sale.findUnique({
+          where: { id },
+          include: { items: true },
+        });
+        if (!existing) {
+          throw new NotFoundException('Venta no encontrada.');
+        }
+        if (existing.cancelled) {
+          throw new BadRequestException(
+            'No se puede editar una venta que ya fue anulada.',
+          );
+        }
+        if (existing.layawayId) {
+          throw new BadRequestException(
+            'Las ventas generadas desde un apartado retirado no se pueden editar aquí.',
+          );
+        }
+
+        // Mapear cantidades y costos congelados originales por variante
+        const oldQtyByVariant = new Map<string, number>();
+        const oldUnitCostByVariant = new Map<string, number>();
+        for (const oldItem of existing.items) {
+          oldQtyByVariant.set(
+            oldItem.productVariantId,
+            (oldQtyByVariant.get(oldItem.productVariantId) ?? 0) +
+              oldItem.quantity,
+          );
+          oldUnitCostByVariant.set(
+            oldItem.productVariantId,
+            Number(oldItem.unitCost),
+          );
+        }
+
+        const newQtyByVariant = new Map<string, number>();
+        for (const item of dto.items) {
+          newQtyByVariant.set(
+            item.productVariantId,
+            (newQtyByVariant.get(item.productVariantId) ?? 0) + item.quantity,
+          );
+        }
+
+        // Reconciliar deltas de stock atómicamente
+        const allVariantIds = new Set([
+          ...oldQtyByVariant.keys(),
+          ...newQtyByVariant.keys(),
+        ]);
+
+        const variantCache = new Map<
+          string,
+          {
+            id: string;
+            size: string;
+            stock: number;
+            active: boolean;
+            purchasePrice: Prisma.Decimal;
+            product: { id: string; name: string; active: boolean };
+          }
+        >();
+
+        for (const variantId of allVariantIds) {
+          const oldQty = oldQtyByVariant.get(variantId) ?? 0;
+          const newQty = newQtyByVariant.get(variantId) ?? 0;
+          const delta = newQty - oldQty;
+
+          const variant = await tx.productVariant.findUnique({
+            where: { id: variantId },
+            include: { product: true },
+          });
+          if (!variant) {
+            throw new NotFoundException(
+              'Una de las variantes seleccionadas no existe.',
+            );
+          }
+          variantCache.set(variantId, variant);
+
+          if (delta > 0) {
+            if (!variant.active || !variant.product.active) {
+              throw new NotFoundException(
+                `La variante "${variant.product.name}" (Talla ${variant.size}) está inactiva.`,
+              );
+            }
+            const dec = await tx.productVariant.updateMany({
+              where: { id: variantId, active: true, stock: { gte: delta } },
+              data: { stock: { decrement: delta } },
+            });
+            if (dec.count === 0) {
+              throw new ConflictException(
+                `Stock insuficiente para "${variant.product.name}" (Talla ${variant.size}). Disponible: ${variant.stock}.`,
+              );
+            }
+          } else if (delta < 0) {
+            await tx.productVariant.update({
+              where: { id: variantId },
+              data: { stock: { increment: Math.abs(delta) }, active: true },
+            });
+          }
+        }
+
+        let totalAmount = 0;
+        let totalCost = 0;
+        let totalProfit = 0;
+
+        const newSaleItems: Array<{
+          productVariantId: string;
+          quantity: number;
+          unitSalePrice: Prisma.Decimal;
+          unitCost: Prisma.Decimal;
+          subtotal: Prisma.Decimal;
+          profit: Prisma.Decimal;
+        }> = [];
+
+        for (const item of dto.items) {
+          const variant = variantCache.get(item.productVariantId)!;
+          // Preservar costo congelado original si la variante ya estaba en la venta
+          const unitCostNum =
+            oldUnitCostByVariant.get(item.productVariantId) ??
+            Number(variant.purchasePrice);
+          const subtotalNum = Number(item.unitSalePrice) * item.quantity;
+          const itemCostNum = unitCostNum * item.quantity;
+          const profitNum = subtotalNum - itemCostNum;
+
+          totalAmount += subtotalNum;
+          totalCost += itemCostNum;
+          totalProfit += profitNum;
+
+          newSaleItems.push({
+            productVariantId: variant.id,
+            quantity: item.quantity,
+            unitSalePrice: new Prisma.Decimal(item.unitSalePrice),
+            unitCost: new Prisma.Decimal(unitCostNum),
+            subtotal: new Prisma.Decimal(subtotalNum),
+            profit: new Prisma.Decimal(profitNum),
+          });
+        }
+
+        if (dto.paymentMethod === PaymentMethod.MIXTO) {
+          const splitsSum = (dto.payments ?? []).reduce(
+            (sum, p) => sum + Number(p.amount),
+            0,
+          );
+          if (Math.abs(splitsSum - totalAmount) > 0.5) {
+            throw new BadRequestException(
+              `La suma del pago mixto ($${splitsSum}) debe coincidir con el total de la venta ($${totalAmount}).`,
+            );
+          }
+        } else {
+          normalizedSplits = [
+            {
+              amount: new Prisma.Decimal(totalAmount),
+              paymentMethod: dto.paymentMethod,
+              nequiAccount: normalizedNequi,
+            },
+          ];
+        }
+
+        await tx.saleItem.deleteMany({ where: { saleId: id } });
+        await tx.salePayment.deleteMany({ where: { saleId: id } });
+
+        return tx.sale.update({
+          where: { id },
+          data: {
+            ...(dto.saleDate ? { saleDate: new Date(dto.saleDate) } : {}),
+            totalAmount: new Prisma.Decimal(totalAmount),
+            totalCost: new Prisma.Decimal(totalCost),
+            totalProfit: new Prisma.Decimal(totalProfit),
+            paymentMethod: dto.paymentMethod,
+            nequiAccount: normalizedNequi,
+            notes: dto.notes?.trim() || null,
+            items: { create: newSaleItems },
+            payments: { create: normalizedSplits },
+          },
+          include: {
+            layaway: { select: { id: true, customerName: true } },
+            payments: true,
+            items: {
+              include: {
+                productVariant: {
+                  include: {
+                    product: { include: { brand: true, category: true } },
+                  },
+                },
+              },
+            },
+          },
+        });
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
+
+    return this.mapSale(updated);
   }
 
   async cancel(id: string) {

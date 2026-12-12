@@ -99,6 +99,8 @@ export class CreateSaleDto {
   items: SaleItemInputDto[];
 }
 
+export class UpdateSaleDto extends CreateSaleDto {}
+
 export class SalesFilterQueryDto extends DateRangeQueryDto {
   @IsOptional()
   @IsEnum(PaymentMethod)
