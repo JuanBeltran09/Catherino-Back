@@ -379,6 +379,96 @@ export class ReportsService {
     };
   }
 
+  async getNequiBalances() {
+    const [sales, expenses, transfers] = await Promise.all([
+      this.prisma.sale.findMany({
+        where: { cancelled: false },
+        include: {
+          payments: true,
+          layaway: { include: { payments: true } },
+        },
+      }),
+      this.prisma.expense.findMany({
+        where: { paymentMethod: PaymentMethod.NEQUI },
+      }),
+      this.prisma.cashTransfer.findMany({
+        where: { fromMethod: PaymentMethod.NEQUI },
+      }),
+    ]);
+
+    const map = new Map<
+      string,
+      {
+        account: string;
+        totalReceived: number;
+        totalExpenses: number;
+        totalTransferredToCash: number;
+      }
+    >();
+
+    const ensure = (raw: string | null | undefined) => {
+      const account = raw?.trim() || 'Nequi sin especificar';
+      if (!map.has(account)) {
+        map.set(account, {
+          account,
+          totalReceived: 0,
+          totalExpenses: 0,
+          totalTransferredToCash: 0,
+        });
+      }
+      return map.get(account)!;
+    };
+
+    for (const sale of sales) {
+      const lines =
+        sale.layawayId &&
+        sale.layaway?.payments &&
+        sale.layaway.payments.length > 0
+          ? sale.layaway.payments.map((p) => ({
+              amount: Number(p.amount),
+              paymentMethod: p.paymentMethod,
+              nequiAccount: p.nequiAccount,
+            }))
+          : sale.payments && sale.payments.length > 0
+            ? sale.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount: Number(sale.totalAmount),
+                  paymentMethod: sale.paymentMethod,
+                  nequiAccount: sale.nequiAccount,
+                },
+              ];
+
+      for (const line of lines) {
+        if (line.paymentMethod === PaymentMethod.NEQUI) {
+          ensure(line.nequiAccount).totalReceived += line.amount;
+        }
+      }
+    }
+
+    for (const exp of expenses) {
+      ensure(exp.nequiAccount).totalExpenses += Number(exp.amount);
+    }
+
+    for (const tr of transfers) {
+      ensure(tr.fromNequiAccount).totalTransferredToCash += Number(tr.amount);
+    }
+
+    return Array.from(map.values())
+      .map((entry) => ({
+        ...entry,
+        pendingBalance:
+          entry.totalReceived -
+          entry.totalExpenses -
+          entry.totalTransferredToCash,
+      }))
+      .sort((a, b) => b.pendingBalance - a.pendingBalance || a.account.localeCompare(b.account));
+  }
+
   async getDashboard() {
     const todaySummary = await this.getSummary({ period: 'day' });
     const monthSummary = await this.getSummary({ period: 'month' });

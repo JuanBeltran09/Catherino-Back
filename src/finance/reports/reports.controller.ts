@@ -17,4 +17,9 @@ export class ReportsController {
   getDashboard() {
     return this.reportsService.getDashboard();
   }
+
+  @Get('nequi-balances')
+  getNequiBalances() {
+    return this.reportsService.getNequiBalances();
+  }
 }

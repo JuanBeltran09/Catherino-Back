@@ -165,4 +165,67 @@ describe('ReportsService', () => {
     ]);
     expect(summary.cashFlow.totalTransferredToCash).toBe(10000);
   });
+
+  it('computes accumulated historical Nequi balances minus expenses and transfers', async () => {
+    const prisma = {
+      sale: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 's1',
+            layawayId: null,
+            layaway: null,
+            totalAmount: new Prisma.Decimal(30000),
+            paymentMethod: PaymentMethod.NEQUI,
+            nequiAccount: 'Nequi Sebas',
+            payments: [
+              {
+                amount: new Prisma.Decimal(30000),
+                paymentMethod: PaymentMethod.NEQUI,
+                nequiAccount: 'Nequi Sebas',
+              },
+            ],
+          },
+          {
+            id: 's2',
+            layawayId: null,
+            layaway: null,
+            totalAmount: new Prisma.Decimal(50000),
+            paymentMethod: PaymentMethod.NEQUI,
+            nequiAccount: 'Nequi Sebas',
+            payments: [
+              {
+                amount: new Prisma.Decimal(50000),
+                paymentMethod: PaymentMethod.NEQUI,
+                nequiAccount: 'Nequi Sebas',
+              },
+            ],
+          },
+        ]),
+      },
+      expense: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      cashTransfer: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            amount: new Prisma.Decimal(40000),
+            fromNequiAccount: 'Nequi Sebas',
+          },
+        ]),
+      },
+    };
+
+    const service = new ReportsService(prisma as never);
+    const balances = await service.getNequiBalances();
+
+    expect(balances).toEqual([
+      {
+        account: 'Nequi Sebas',
+        totalReceived: 80000,
+        totalExpenses: 0,
+        totalTransferredToCash: 40000,
+        pendingBalance: 40000,
+      },
+    ]);
+  });
 });

@@ -77,55 +77,176 @@ export class SalesService {
     };
   }
 
+  private async computeNequiSettlementMap(): Promise<
+    Map<
+      string,
+      {
+        status: 'SETTLED' | 'PARTIAL' | 'PENDING';
+        settledAmount: number;
+        totalNequiAmount: number;
+      }
+    >
+  > {
+    const [allSales, nequiExpenses, nequiTransfers] = await Promise.all([
+      this.prisma.sale.findMany({
+        where: { cancelled: false },
+        orderBy: [{ saleDate: 'asc' }, { createdAt: 'asc' }],
+        include: {
+          payments: true,
+          layaway: { include: { payments: true } },
+        },
+      }),
+      this.prisma.expense.findMany({
+        where: { paymentMethod: PaymentMethod.NEQUI },
+        select: { nequiAccount: true, amount: true },
+      }),
+      this.prisma.cashTransfer.findMany({
+        where: { fromMethod: PaymentMethod.NEQUI },
+        select: { fromNequiAccount: true, amount: true },
+      }),
+    ]);
+
+    // Total ya entregado/gastado históricamente por cuenta Nequi
+    const deliveredBudget = new Map<string, number>();
+    const addBudget = (raw: string | null | undefined, amt: number) => {
+      const key = (raw?.trim() || 'Nequi sin especificar').toLowerCase();
+      deliveredBudget.set(key, (deliveredBudget.get(key) ?? 0) + amt);
+    };
+
+    for (const exp of nequiExpenses) {
+      addBudget(exp.nequiAccount, Number(exp.amount));
+    }
+    for (const tr of nequiTransfers) {
+      addBudget(tr.fromNequiAccount, Number(tr.amount));
+    }
+
+    const result = new Map<
+      string,
+      {
+        status: 'SETTLED' | 'PARTIAL' | 'PENDING';
+        settledAmount: number;
+        totalNequiAmount: number;
+      }
+    >();
+
+    // Asignación FIFO cronológica (sin modificar las ventas en BD)
+    for (const sale of allSales) {
+      const lines =
+        sale.layawayId &&
+        sale.layaway?.payments &&
+        sale.layaway.payments.length > 0
+          ? sale.layaway.payments.map((p) => ({
+              amount: Number(p.amount),
+              paymentMethod: p.paymentMethod,
+              nequiAccount: p.nequiAccount,
+            }))
+          : sale.payments && sale.payments.length > 0
+            ? sale.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount: Number(sale.totalAmount),
+                  paymentMethod: sale.paymentMethod,
+                  nequiAccount: sale.nequiAccount,
+                },
+              ];
+
+      const nequiLines = lines.filter(
+        (l) => l.paymentMethod === PaymentMethod.NEQUI && l.amount > 0,
+      );
+      if (nequiLines.length === 0) continue;
+
+      let totalNequiAmount = 0;
+      let settledAmount = 0;
+
+      for (const line of nequiLines) {
+        totalNequiAmount += line.amount;
+        const key = (
+          line.nequiAccount?.trim() || 'Nequi sin especificar'
+        ).toLowerCase();
+        const available = deliveredBudget.get(key) ?? 0;
+        const applied = Math.min(available, line.amount);
+        if (applied > 0) {
+          settledAmount += applied;
+          deliveredBudget.set(key, available - applied);
+        }
+      }
+
+      const status: 'SETTLED' | 'PARTIAL' | 'PENDING' =
+        settledAmount >= totalNequiAmount - 0.5
+          ? 'SETTLED'
+          : settledAmount > 0.5
+            ? 'PARTIAL'
+            : 'PENDING';
+
+      result.set(sale.id, {
+        status,
+        settledAmount: Math.round(settledAmount),
+        totalNequiAmount: Math.round(totalNequiAmount),
+      });
+    }
+
+    return result;
+  }
+
   async findAll(query: SalesFilterQueryDto) {
     const { start, end } = resolveDateRange(query);
     const includeCancelled = query.includeCancelled === 'true';
 
-    const sales = await this.prisma.sale.findMany({
-      where: {
-        saleDate: { gte: start, lte: end },
-        ...(includeCancelled ? {} : { cancelled: false }),
-        ...(query.paymentMethod ? { paymentMethod: query.paymentMethod } : {}),
-        ...(query.nequiAccount
-          ? {
-              OR: [
-                {
-                  nequiAccount: {
-                    contains: query.nequiAccount.trim(),
-                    mode: 'insensitive',
+    const [sales, settlementMap] = await Promise.all([
+      this.prisma.sale.findMany({
+        where: {
+          saleDate: { gte: start, lte: end },
+          ...(includeCancelled ? {} : { cancelled: false }),
+          ...(query.paymentMethod ? { paymentMethod: query.paymentMethod } : {}),
+          ...(query.nequiAccount
+            ? {
+                OR: [
+                  {
+                    nequiAccount: {
+                      contains: query.nequiAccount.trim(),
+                      mode: 'insensitive',
+                    },
                   },
-                },
-                {
-                  payments: {
-                    some: {
-                      nequiAccount: {
-                        contains: query.nequiAccount.trim(),
-                        mode: 'insensitive',
+                  {
+                    payments: {
+                      some: {
+                        nequiAccount: {
+                          contains: query.nequiAccount.trim(),
+                          mode: 'insensitive',
+                        },
                       },
                     },
                   },
+                ],
+              }
+            : {}),
+        },
+        orderBy: [{ saleDate: 'desc' }, { createdAt: 'desc' }],
+        include: {
+          layaway: { select: { id: true, customerName: true } },
+          payments: true,
+          items: {
+            include: {
+              productVariant: {
+                include: {
+                  product: { include: { brand: true, category: true } },
                 },
-              ],
-            }
-          : {}),
-      },
-      orderBy: [{ saleDate: 'desc' }, { createdAt: 'desc' }],
-      include: {
-        layaway: { select: { id: true, customerName: true } },
-        payments: true,
-        items: {
-          include: {
-            productVariant: {
-              include: {
-                product: { include: { brand: true, category: true } },
               },
             },
           },
         },
-      },
-    });
+      }),
+      this.computeNequiSettlementMap(),
+    ]);
 
-    return sales.map((s) => this.mapSale(s));
+    return sales.map((s) => ({
+      ...this.mapSale(s),
+      nequiSettlement: settlementMap.get(s.id) ?? null,
+    }));
   }
 
   async getNequiAccounts(): Promise<string[]> {
