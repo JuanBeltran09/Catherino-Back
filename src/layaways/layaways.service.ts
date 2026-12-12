@@ -448,6 +448,17 @@ export class LayawaysService {
           );
         }
 
+        // Ocultar automáticamente si la variante quedó en 0 disponible y 0 apartado
+        await tx.productVariant.updateMany({
+          where: {
+            id: item.productVariantId,
+            stock: 0,
+            reservedStock: 0,
+            active: true,
+          },
+          data: { active: false },
+        });
+
         const unitSale = Number(item.agreedUnitPrice);
         const unitCost = Number(item.unitCostSnapshot);
         const subtotal = unitSale * item.quantity;

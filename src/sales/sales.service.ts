@@ -288,6 +288,114 @@ export class SalesService {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }
 
+  private async assertNequiReductionAllowed(
+    tx: Prisma.TransactionClient,
+    oldNequiByAccount: Map<string, number>,
+    newNequiByAccount: Map<string, number>,
+  ) {
+    const reductions = new Map<string, { label: string; amount: number }>();
+    for (const [key, oldAmt] of oldNequiByAccount.entries()) {
+      const newAmt = newNequiByAccount.get(key) ?? 0;
+      const diff = oldAmt - newAmt;
+      if (diff > 0.01) {
+        reductions.set(key, { label: key, amount: diff });
+      }
+    }
+    if (reductions.size === 0) return;
+
+    const [sales, expenses, transfers] = await Promise.all([
+      tx.sale.findMany({
+        where: { cancelled: false },
+        include: {
+          payments: true,
+          layaway: { include: { payments: true } },
+        },
+      }),
+      tx.expense.findMany({
+        where: { paymentMethod: PaymentMethod.NEQUI },
+        select: { nequiAccount: true, amount: true },
+      }),
+      tx.cashTransfer.findMany({
+        where: { fromMethod: PaymentMethod.NEQUI },
+        select: { fromNequiAccount: true, amount: true },
+      }),
+    ]);
+
+    const balanceByKey = new Map<string, number>();
+    const displayByKey = new Map<string, string>();
+    const addBalance = (raw: string | null | undefined, delta: number) => {
+      const label = raw?.trim() || 'Nequi sin especificar';
+      const key = label.toLowerCase();
+      if (!displayByKey.has(key)) displayByKey.set(key, label);
+      balanceByKey.set(key, (balanceByKey.get(key) ?? 0) + delta);
+    };
+
+    for (const s of sales) {
+      const lines =
+        s.layawayId && s.layaway?.payments && s.layaway.payments.length > 0
+          ? s.layaway.payments.map((p) => ({
+              amount: Number(p.amount),
+              paymentMethod: p.paymentMethod,
+              nequiAccount: p.nequiAccount,
+            }))
+          : s.payments && s.payments.length > 0
+            ? s.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount: Number(s.totalAmount),
+                  paymentMethod: s.paymentMethod,
+                  nequiAccount: s.nequiAccount,
+                },
+              ];
+
+      for (const line of lines) {
+        if (line.paymentMethod === PaymentMethod.NEQUI) {
+          addBalance(line.nequiAccount, line.amount);
+        }
+      }
+    }
+
+    for (const exp of expenses) {
+      addBalance(exp.nequiAccount, -Number(exp.amount));
+    }
+    for (const tr of transfers) {
+      addBalance(tr.fromNequiAccount, -Number(tr.amount));
+    }
+
+    for (const [key, red] of reductions.entries()) {
+      const currentBalance = balanceByKey.get(key) ?? 0;
+      if (currentBalance - red.amount < -0.01) {
+        const display = displayByKey.get(key) ?? red.label;
+        throw new ConflictException(
+          `No puedes quitar o reducir $${Math.round(red.amount).toLocaleString('es-CO')} de "${display}" porque ese dinero ya fue retirado a efectivo o gastado (saldo disponible actual: $${Math.max(0, Math.round(currentBalance)).toLocaleString('es-CO')}). Primero deshaz el retiro en Reportes o conserva ese monto en Nequi usando pago Mixto.`,
+        );
+      }
+    }
+  }
+
+  private collectNequiMap(
+    lines: Array<{
+      amount: number;
+      paymentMethod: PaymentMethod;
+      nequiAccount: string | null;
+    }>,
+  ): Map<string, number> {
+    const map = new Map<string, number>();
+    for (const line of lines) {
+      if (line.paymentMethod === PaymentMethod.NEQUI && line.amount > 0) {
+        const key = (
+          line.nequiAccount?.trim() || 'Nequi sin especificar'
+        ).toLowerCase();
+        map.set(key, (map.get(key) ?? 0) + line.amount);
+      }
+    }
+    return map;
+  }
+
   async create(dto: CreateSaleDto) {
     let normalizedNequi: string | null = null;
     let normalizedSplits: Array<{
@@ -359,6 +467,17 @@ export class SalesService {
               `Stock insuficiente para "${variant.product.name}" (Talla ${variant.size}). Disponible: ${variant.stock}.`,
             );
           }
+
+          // Ocultar automáticamente si la variante quedó en 0 disponible y 0 apartado
+          await tx.productVariant.updateMany({
+            where: {
+              id: item.productVariantId,
+              stock: 0,
+              reservedStock: 0,
+              active: true,
+            },
+            data: { active: false },
+          });
 
           const unitCostNum = Number(variant.purchasePrice);
           const subtotalNum = Number(item.unitSalePrice) * item.quantity;
@@ -464,7 +583,7 @@ export class SalesService {
       async (tx) => {
         const existing = await tx.sale.findUnique({
           where: { id },
-          include: { items: true },
+          include: { items: true, payments: true },
         });
         if (!existing) {
           throw new NotFoundException('Venta no encontrada.');
@@ -552,6 +671,15 @@ export class SalesService {
                 `Stock insuficiente para "${variant.product.name}" (Talla ${variant.size}). Disponible: ${variant.stock}.`,
               );
             }
+            await tx.productVariant.updateMany({
+              where: {
+                id: variantId,
+                stock: 0,
+                reservedStock: 0,
+                active: true,
+              },
+              data: { active: false },
+            });
           } else if (delta < 0) {
             await tx.productVariant.update({
               where: { id: variantId },
@@ -617,6 +745,34 @@ export class SalesService {
           ];
         }
 
+        // Verificar que cambiar/reducir Nequi no deje ninguna cuenta Nequi en saldo negativo
+        const oldPaymentLines =
+          existing.payments && existing.payments.length > 0
+            ? existing.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount: Number(existing.totalAmount),
+                  paymentMethod: existing.paymentMethod,
+                  nequiAccount: existing.nequiAccount,
+                },
+              ];
+
+        const newPaymentLines = normalizedSplits.map((p) => ({
+          amount: Number(p.amount),
+          paymentMethod: p.paymentMethod,
+          nequiAccount: p.nequiAccount,
+        }));
+
+        await this.assertNequiReductionAllowed(
+          tx,
+          this.collectNequiMap(oldPaymentLines),
+          this.collectNequiMap(newPaymentLines),
+        );
+
         await tx.saleItem.deleteMany({ where: { saleId: id } });
         await tx.salePayment.deleteMany({ where: { saleId: id } });
 
@@ -657,7 +813,7 @@ export class SalesService {
   async cancel(id: string) {
     const existing = await this.prisma.sale.findUnique({
       where: { id },
-      include: { items: true },
+      include: { items: true, payments: true },
     });
     if (!existing) {
       throw new NotFoundException('Venta no encontrada.');
@@ -673,6 +829,27 @@ export class SalesService {
 
     const cancelled = await this.prisma.$transaction(
       async (tx) => {
+        const oldPaymentLines =
+          existing.payments && existing.payments.length > 0
+            ? existing.payments.map((p) => ({
+                amount: Number(p.amount),
+                paymentMethod: p.paymentMethod,
+                nequiAccount: p.nequiAccount,
+              }))
+            : [
+                {
+                  amount: Number(existing.totalAmount),
+                  paymentMethod: existing.paymentMethod,
+                  nequiAccount: existing.nequiAccount,
+                },
+              ];
+
+        await this.assertNequiReductionAllowed(
+          tx,
+          this.collectNequiMap(oldPaymentLines),
+          new Map(),
+        );
+
         for (const item of existing.items) {
           await tx.productVariant.update({
             where: { id: item.productVariantId },

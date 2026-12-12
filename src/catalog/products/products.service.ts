@@ -97,7 +97,12 @@ export class ProductsService {
         brand: true,
         category: true,
         variants: {
-          where: includeInactive ? undefined : { active: true },
+          where: includeInactive
+            ? undefined
+            : {
+                active: true,
+                OR: [{ stock: { gt: 0 } }, { reservedStock: { gt: 0 } }],
+              },
           orderBy: [{ size: 'asc' }, { purchasePrice: 'asc' }],
         },
       },
@@ -291,14 +296,44 @@ export class ProductsService {
   async updateVariantStock(variantId: string, dto: UpdateVariantStockDto) {
     const existing = await this.prisma.productVariant.findUnique({
       where: { id: variantId },
+      include: {
+        _count: {
+          select: { saleItems: true, invoiceItems: true, layawayItems: true },
+        },
+      },
     });
     if (!existing) {
       throw new NotFoundException('Variante no encontrada.');
     }
 
+    // Si el stock llega a 0 y no hay unidades apartadas, eliminar o archivar automáticamente
+    if (dto.stock === 0 && existing.reservedStock === 0) {
+      const hasHistory =
+        existing._count.saleItems > 0 ||
+        existing._count.invoiceItems > 0 ||
+        existing._count.layawayItems > 0;
+
+      if (!hasHistory) {
+        await this.prisma.productVariant.delete({ where: { id: variantId } });
+        return { id: variantId, deleted: true, stock: 0 };
+      }
+
+      const archived = await this.prisma.productVariant.update({
+        where: { id: variantId },
+        data: { stock: 0, active: false },
+      });
+      return {
+        ...archived,
+        purchasePrice: Number(archived.purchasePrice),
+        minSalePrice:
+          archived.minSalePrice !== null ? Number(archived.minSalePrice) : null,
+        salePrice: archived.salePrice !== null ? Number(archived.salePrice) : null,
+      };
+    }
+
     const updated = await this.prisma.productVariant.update({
       where: { id: variantId },
-      data: { stock: dto.stock },
+      data: { stock: dto.stock, active: true },
     });
 
     return {

@@ -8,10 +8,18 @@ describe('SalesService', () => {
       productVariant: {
         findUnique: jest.fn(),
         updateMany: jest.fn(),
+        update: jest.fn(),
       },
       sale: {
         create: jest.fn(),
+        findUnique: jest.fn(),
+        findMany: jest.fn(),
+        update: jest.fn(),
       },
+      saleItem: { deleteMany: jest.fn() },
+      salePayment: { deleteMany: jest.fn() },
+      expense: { findMany: jest.fn() },
+      cashTransfer: { findMany: jest.fn() },
     };
     const prisma = {
       $transaction: jest.fn((cb: (client: typeof tx) => unknown) => cb(tx)),
@@ -148,5 +156,72 @@ describe('SalesService', () => {
 
     expect(res.paymentMethod).toBe('MIXTO');
     expect(res.payments).toHaveLength(2);
+  });
+
+  it('blocks editing a Nequi sale to EFECTIVO if that Nequi money was already withdrawn (prevents negative Nequi)', async () => {
+    const { prisma, tx } = createMockPrisma();
+    tx.sale.findUnique.mockResolvedValue({
+      id: 'sale-nq',
+      cancelled: false,
+      layawayId: null,
+      totalAmount: new Prisma.Decimal(10000),
+      paymentMethod: 'NEQUI',
+      nequiAccount: 'Nequi Juan',
+      items: [
+        {
+          productVariantId: 'v1',
+          quantity: 1,
+          unitCost: new Prisma.Decimal(5000),
+        },
+      ],
+      payments: [
+        {
+          amount: new Prisma.Decimal(10000),
+          paymentMethod: 'NEQUI',
+          nequiAccount: 'Nequi Juan',
+        },
+      ],
+    });
+    tx.productVariant.findUnique.mockResolvedValue({
+      id: 'v1',
+      size: 'M',
+      stock: 4,
+      active: true,
+      purchasePrice: new Prisma.Decimal(5000),
+      product: { id: 'p1', name: 'Camisa', active: true },
+    });
+    // Saldo actual en Nequi Juan: $10.000 recibidos - $10.000 retirados = $0
+    tx.sale.findMany.mockResolvedValue([
+      {
+        id: 'sale-nq',
+        layawayId: null,
+        layaway: null,
+        totalAmount: new Prisma.Decimal(10000),
+        paymentMethod: 'NEQUI',
+        nequiAccount: 'Nequi Juan',
+        payments: [
+          {
+            amount: new Prisma.Decimal(10000),
+            paymentMethod: 'NEQUI',
+            nequiAccount: 'Nequi Juan',
+          },
+        ],
+      },
+    ]);
+    tx.expense.findMany.mockResolvedValue([]);
+    tx.cashTransfer.findMany.mockResolvedValue([
+      {
+        fromNequiAccount: 'Nequi Juan',
+        amount: new Prisma.Decimal(10000),
+      },
+    ]);
+
+    const service = new SalesService(prisma as never);
+    await expect(
+      service.update('sale-nq', {
+        paymentMethod: 'EFECTIVO',
+        items: [{ productVariantId: 'v1', quantity: 1, unitSalePrice: 10000 }],
+      }),
+    ).rejects.toThrow(ConflictException);
   });
 });
