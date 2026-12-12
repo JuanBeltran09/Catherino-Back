@@ -208,8 +208,17 @@ export class InvoicesService {
           productId = existingProduct.id;
         }
 
+        // Agrupar tallas repetidas dentro del mismo ítem para evitar colisión única
+        const mergedSizes = new Map<string, number>();
         for (const sq of item.sizes) {
           const cleanSize = sq.size.trim();
+          mergedSizes.set(
+            cleanSize,
+            (mergedSizes.get(cleanSize) ?? 0) + sq.quantity,
+          );
+        }
+
+        for (const [cleanSize, quantity] of mergedSizes.entries()) {
           const existingSameCost = await tx.productVariant.findUnique({
             where: {
               productId_size_purchasePrice: {
@@ -226,7 +235,7 @@ export class InvoicesService {
             const updatedVariant = await tx.productVariant.update({
               where: { id: existingSameCost.id },
               data: {
-                stock: { increment: sq.quantity },
+                stock: { increment: quantity },
                 active: true,
                 ...(item.minSalePrice !== undefined
                   ? { minSalePrice: new Prisma.Decimal(item.minSalePrice) }
@@ -256,7 +265,7 @@ export class InvoicesService {
                 productId,
                 size: cleanSize,
                 purchasePrice: unitCostDec,
-                stock: sq.quantity,
+                stock: quantity,
                 reservedStock: 0,
                 active: true,
                 ...(item.minSalePrice !== undefined
@@ -270,12 +279,12 @@ export class InvoicesService {
             variantId = createdVariant.id;
           }
 
-          const subtotalNum = Number(item.unitCost) * sq.quantity;
+          const subtotalNum = Number(item.unitCost) * quantity;
           computedTotal += subtotalNum;
 
           invoiceItemsToCreate.push({
             productVariantId: variantId,
-            quantity: sq.quantity,
+            quantity,
             unitCost: unitCostDec,
             subtotal: new Prisma.Decimal(subtotalNum),
           });
@@ -312,7 +321,7 @@ export class InvoicesService {
           },
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return this.mapInvoice(createdInvoice);
   }
@@ -439,8 +448,16 @@ export class InvoicesService {
           productId = existingProduct.id;
         }
 
+        const mergedSizes = new Map<string, number>();
         for (const sq of item.sizes) {
           const cleanSize = sq.size.trim();
+          mergedSizes.set(
+            cleanSize,
+            (mergedSizes.get(cleanSize) ?? 0) + sq.quantity,
+          );
+        }
+
+        for (const [cleanSize, quantity] of mergedSizes.entries()) {
           const existingSameCost = await tx.productVariant.findUnique({
             where: {
               productId_size_purchasePrice: {
@@ -501,15 +518,15 @@ export class InvoicesService {
 
           newQtyByVariant.set(
             variantId,
-            (newQtyByVariant.get(variantId) ?? 0) + sq.quantity,
+            (newQtyByVariant.get(variantId) ?? 0) + quantity,
           );
 
-          const subtotalNum = Number(item.unitCost) * sq.quantity;
+          const subtotalNum = Number(item.unitCost) * quantity;
           computedTotal += subtotalNum;
 
           newItemsToCreate.push({
             productVariantId: variantId,
-            quantity: sq.quantity,
+            quantity,
             unitCost: unitCostDec,
             subtotal: new Prisma.Decimal(subtotalNum),
           });
@@ -588,7 +605,7 @@ export class InvoicesService {
           },
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return this.mapInvoice(updatedInvoice);
   }

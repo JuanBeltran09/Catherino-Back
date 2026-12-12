@@ -247,7 +247,7 @@ export class LayawaysService {
           payments: { orderBy: { paidAt: 'asc' } },
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return this.mapLayaway(created);
   }
@@ -486,7 +486,7 @@ export class LayawaysService {
           sale: { select: { id: true, saleDate: true } },
         },
       });
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return this.mapLayaway(completed);
   }
