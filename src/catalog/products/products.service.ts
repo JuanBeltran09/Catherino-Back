@@ -65,6 +65,42 @@ export class ProductsService {
 
   async findAll(query: ProductFilterQueryDto) {
     const includeInactive = query.includeInactive === 'true';
+    const andFilters: Prisma.ProductWhereInput[] = [];
+
+    if (query.size) {
+      andFilters.push({
+        variants: {
+          some: {
+            size: query.size.trim(),
+            ...(includeInactive ? {} : { active: true }),
+            ...(query.stockStatus === 'in_stock' ? { stock: { gt: 0 } } : {}),
+          },
+        },
+      });
+    }
+
+    if (query.stockStatus === 'in_stock') {
+      andFilters.push({
+        variants: {
+          some: {
+            active: true,
+            stock: { gt: 0 },
+          },
+        },
+      });
+    } else if (query.stockStatus === 'out_of_stock') {
+      andFilters.push({
+        NOT: {
+          variants: {
+            some: {
+              active: true,
+              stock: { gt: 0 },
+            },
+          },
+        },
+      });
+    }
+
     const where: Prisma.ProductWhereInput = {
       ...(includeInactive ? {} : { active: true }),
       ...(query.brandId ? { brandId: query.brandId } : {}),
@@ -78,16 +114,7 @@ export class ProductsService {
             ],
           }
         : {}),
-      ...(query.size
-        ? {
-            variants: {
-              some: {
-                size: query.size.trim(),
-                ...(includeInactive ? {} : { active: true }),
-              },
-            },
-          }
-        : {}),
+      ...(andFilters.length > 0 ? { AND: andFilters } : {}),
     };
 
     const products = await this.prisma.product.findMany({
@@ -110,7 +137,9 @@ export class ProductsService {
 
     const mapped = products.map((p) => this.mapProduct(p));
     if (query.lowStockOnly === 'true') {
-      return mapped.filter((p) => p.totalStock <= 10);
+      return query.stockStatus === 'in_stock'
+        ? mapped.filter((p) => p.totalStock > 0 && p.totalStock <= 10)
+        : mapped.filter((p) => p.totalStock <= 10);
     }
     return mapped;
   }

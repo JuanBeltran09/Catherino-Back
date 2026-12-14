@@ -296,3 +296,41 @@ model CashTransfer {
   @@index([fromMethod, date])
   @@index([fromNequiAccount, date])
 }
+
+model AdminUser {
+  id                     String                @id @default(cuid())
+  displayName            String                @default("Administrador Catherino")
+  email                  String?               @unique
+  phone                  String?               @unique
+  passwordHash           String
+  isActive               Boolean               @default(true)
+  mfaEnabled             Boolean               @default(false)
+  mfaTotpSecretEncrypted String?
+  mfaRecoveryHashes      String?
+  mfaConfirmedAt         DateTime?
+  mfaFailedAttempts      Int                   @default(0)
+  mfaLockedUntil         DateTime?
+  sessionVersion         Int                   @default(1)
+  adminInviteCodeHash    String?
+  adminInviteExpiresAt   DateTime?
+  lastLoginAt            DateTime?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  refreshSessions        AdminRefreshSession[]
+
+  @@index([isActive])
+}
+
+model AdminRefreshSession {
+  id          String    @id @default(cuid())
+  adminUserId String
+  tokenHash   String    @unique
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  userAgent   String?
+  createdAt   DateTime  @default(now())
+  adminUser   AdminUser @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
+
+  @@index([adminUserId, revokedAt])
+  @@index([expiresAt])
+}

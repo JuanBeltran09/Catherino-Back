@@ -207,4 +207,8 @@ export class ProductFilterQueryDto {
   @IsOptional()
   @IsString()
   includeInactive?: string;
+
+  @IsOptional()
+  @IsString()
+  stockStatus?: 'in_stock' | 'out_of_stock' | 'all';
 }

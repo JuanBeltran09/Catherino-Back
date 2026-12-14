@@ -30,6 +30,7 @@ async function bootstrap() {
     .setTitle('Catherino API')
     .setDescription('API REST de inventario, compras, ventas, apartados y finanzas para Catherino')
     .setVersion('1.0')
+    .addBearerAuth()
     .build();
   const document = SwaggerModule.createDocument(app, swaggerConfig);
   SwaggerModule.setup('api/docs', app, document);
